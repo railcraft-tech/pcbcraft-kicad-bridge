@@ -1,0 +1,22 @@
+[package]
+name = "pcbcraft-kicad-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Works on what is open in a running KiCad, by lines of JSON on stdin and stdout"
+repository = "https://github.com/railcraft-tech/pcbcraft-kicad-bridge"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+protobuf = "=3.7.2"
+serde = { version = "1", features = ["derive"] }
+# An angle has to arrive as it was sent, to the last bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[build-dependencies]
+protobuf-codegen = "=3.7.2"
+
+[profile.release]
+strip = true
