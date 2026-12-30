@@ -97,7 +97,7 @@ pub(crate) fn copper_of(item: &Any) -> Option<Copper> {
 
 /// `In1.Cu` is `BL_In1_Cu` in the messages. KiCad can crash on an item whose
 /// layer it does not know.
-fn layer_of(name: &str) -> Result<BoardLayer> {
+pub(crate) fn layer_of(name: &str) -> Result<BoardLayer> {
     BoardLayer::enum_descriptor()
         .value_by_name(&format!("BL_{}", name.replacen('.', "_", 1)))
         .and_then(|value| protobuf::Enum::from_i32(value.value()))

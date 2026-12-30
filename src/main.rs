@@ -14,6 +14,7 @@ mod footprint;
 mod messages;
 mod open_board;
 mod open_schematic;
+mod print;
 mod serve;
 mod session;
 mod transport;

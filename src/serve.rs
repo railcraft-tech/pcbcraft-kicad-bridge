@@ -156,6 +156,6 @@ mod tests {
             serde_json::from_str::<Request>(line).unwrap_or_else(|err| panic!("{err}: {line}"));
             count += 1;
         }
-        assert_eq!(count, 20, "every example is read");
+        assert_eq!(count, 23, "every example is read");
     }
 }

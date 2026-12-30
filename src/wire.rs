@@ -74,7 +74,12 @@ pub enum Edit {
     /// Delete the item with this id.
     Delete(String),
     Move(Motion),
-    /// Put a moved or deleted item back as it was.
+    /// Add a text, or one straight line, beside the copper.
+    Print(Print),
+    /// Change how a text looks. One of a footprint is meant as it is before the
+    /// footprint moves.
+    Restyle(Look),
+    /// Put a changed or deleted item back as it was.
     Restore(Original),
 }
 
@@ -88,6 +93,61 @@ pub struct Motion {
     pub rotation: f64,
     /// It goes to the other face of the board.
     pub flip: bool,
+}
+
+/// A new text or line on a layer that is no copper.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Print {
+    pub id: String,
+    pub layer: String,
+    pub form: PrintForm,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PrintForm {
+    Text {
+        words: String,
+        /// The middle of its height, at the end that `align` says.
+        at: [i64; 2],
+        /// In degrees.
+        rotation: f64,
+        /// Of the letters.
+        height: i64,
+        width: i64,
+        /// KiCad works it out when it is left out.
+        stroke: Option<i64>,
+        align: Align,
+        /// To be read from the back.
+        mirrored: bool,
+    },
+    Line {
+        width: i64,
+        ends: [[i64; 2]; 2],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// How the text with this id is to look. What is left out stays as it is.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Look {
+    pub id: String,
+    pub at: Option<[i64; 2]>,
+    /// The angle KiCad shows, in degrees.
+    pub rotation: Option<f64>,
+    /// Of the letters. Their width goes along.
+    pub height: Option<i64>,
+    pub stroke: Option<i64>,
+    pub hidden: Option<bool>,
 }
 
 /// A footprint on an open board.

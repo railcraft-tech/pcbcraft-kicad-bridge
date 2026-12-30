@@ -1,5 +1,6 @@
 //! One board that is open in KiCad.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,16 +8,18 @@ use anyhow::{ensure, Context, Result};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use protobuf::well_known_types::any::Any;
 use protobuf::well_known_types::empty::Empty;
-use protobuf::{Message, MessageField};
+use protobuf::{Message, MessageField, MessageFull};
 
 use crate::copper::{copper_of, id_of, item_of};
-use crate::footprint::{moved, part_of};
+use crate::footprint::{look_on_other_face, moved, part_of};
 use crate::messages::base_commands::Ping;
-use crate::messages::base_types::{DocumentSpecifier, ItemHeader};
+use crate::messages::base_types::{DocumentSpecifier, ItemHeader, KIID};
 use crate::messages::board_commands::{
     FlipItems, FlipItemsResponse, GetNets, NetsResponse, RefillZones,
 };
-use crate::messages::board_types::{Arc as TrackArc, FootprintInstance, Track, Via};
+use crate::messages::board_types::{
+    Arc as TrackArc, BoardGraphicShape, BoardText, BoardTextBox, FootprintInstance, Track, Via,
+};
 use crate::messages::editor_commands::{
     BeginCommit, BeginCommitResponse, CommitAction, CreateItems, CreateItemsResponse, DeleteItems,
     DeleteItemsResponse, EndCommit, EndCommitResponse, GetItems, GetItemsById, GetItemsResponse,
@@ -26,8 +29,9 @@ use crate::messages::editor_commands::{
 use crate::messages::enums::KiCadObjectType;
 use crate::messages::envelope::ApiStatusCode;
 use crate::messages::project_commands::SaveDocument;
+use crate::print::{self, restyled};
 use crate::session::{ApiError, Session};
-use crate::wire::{Copper, Edit, Original, Part};
+use crate::wire::{Copper, Edit, Look, Original, Part};
 
 /// Writing a large board as text or ending a large commit takes KiCad under a
 /// second when it is idle.
@@ -76,7 +80,7 @@ impl LiveBoard {
             .iter()
             .map(|item| {
                 Ok(Original {
-                    id: id_in(item).context("KiCad sent an item that is no copper and no part")?,
+                    id: id_in(item).context("KiCad sent a kind of item that is not known")?,
                     data: BASE64_STANDARD.encode(item.write_to_bytes()?),
                 })
             })
@@ -97,9 +101,13 @@ impl LiveBoard {
     }
 
     pub fn change(&mut self, name: &str, edits: &[Edit]) -> Result<()> {
+        // First, because KiCad gives the fields of a footprint new ids when it
+        // takes back that it was turned over.
+        let homes = self.with_texts(edits)?;
         let turned = self.turned_over(edits)?;
+        let changed = with_new_looks(edits, &homes, turned)?;
         self.commit(name, CommitAction::CMA_COMMIT, |board| {
-            board.make(edits, &turned)
+            board.make(edits, changed)
         })
     }
 
@@ -194,6 +202,19 @@ impl LiveBoard {
         Ok(done)
     }
 
+    /// Everything that can have a text which is to look different.
+    fn with_texts(&mut self, edits: &[Edit]) -> Result<Vec<Any>> {
+        let ids: Vec<String> = looks(edits).map(|look| look.id.clone()).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The footprints come first, because KiCad can name one of their texts
+        // alone as well.
+        let mut items = self.items(&[KiCadObjectType::KOT_PCB_FOOTPRINT])?;
+        items.extend(self.items_with(&ids)?);
+        Ok(items)
+    }
+
     /// The footprints that go to the other face, as KiCad turns them over.
     ///
     /// KiCad's undo breaks when one commit turns a footprint over and changes
@@ -220,44 +241,47 @@ impl LiveBoard {
     }
 
     /// Put the edits into the commit that was begun. KiCad answers for each
-    /// one apart, and one that it refuses spoils all.
-    fn make(&mut self, edits: &[Edit], turned: &[Any]) -> Result<()> {
+    /// one apart, and one that it refuses spoils all. `changed` has the items
+    /// that are not to be as KiCad has them.
+    fn make(&mut self, edits: &[Edit], mut changed: BTreeMap<String, Any>) -> Result<()> {
         let mut create = CreateItems::new();
-        let mut update = UpdateItems::new();
+        let mut update = Vec::new();
         let mut delete = DeleteItems::new();
+        let restored = edits.iter().filter_map(|edit| match edit {
+            Edit::Restore(original) => Some(original.id.clone()),
+            _ => None,
+        });
+        let there = self.items_with(&restored.collect::<Vec<_>>())?;
         for edit in edits {
             match edit {
                 Edit::Add { copper, free } => create.items.push(item_of(copper, *free)?),
+                Edit::Print(new) => create.items.push(print::item_of(new)?),
                 Edit::Delete(id) => delete.item_ids.push(id_of(id)),
+                // It is in `changed`.
+                Edit::Restyle(_) => {}
                 Edit::Move(motion) => {
-                    let now = if motion.flip {
-                        turned.to_vec()
-                    } else {
-                        self.items_with(std::slice::from_ref(&motion.id))?
+                    let part = match changed.remove(&motion.id) {
+                        Some(part) => Some(part),
+                        None => self.items_with(std::slice::from_ref(&motion.id))?.pop(),
                     };
-                    let part = now
-                        .iter()
-                        .find(|item| id_in(item).as_ref() == Some(&motion.id))
-                        .context("KiCad does not have the footprint")?;
-                    update.items.push(moved(part, motion.at, motion.rotation)?);
+                    let part = part.context("KiCad does not have the footprint")?;
+                    update.push(moved(&part, motion.at, motion.rotation)?);
                 }
                 Edit::Restore(original) => {
                     let item = item_from(original)?;
-                    // A moved footprint is still there, deleted copper is not.
-                    if item.is::<FootprintInstance>() {
-                        update.items.push(item);
+                    // A changed text is still there, deleted copper is not. A
+                    // footprint is never deleted here.
+                    let is_there = |id| there.iter().any(|one| id_in(one).as_ref() == Some(id));
+                    if item.is::<FootprintInstance>() || is_there(&original.id) {
+                        update.push(item);
                     } else {
                         create.items.push(item);
                     }
                 }
             }
         }
-        if !update.items.is_empty() {
-            update.header = self.header();
-            let answer: UpdateItemsResponse = self.session.call_within(&update, WORK_WAIT)?;
-            let results = answer.updated_items.iter().map(|one| &*one.status);
-            accepted(update.items.len(), results)?;
-        }
+        update.extend(changed.into_values());
+        self.update(update)?;
         if !create.items.is_empty() {
             create.header = self.header();
             let answer: CreateItemsResponse = self.session.call_within(&create, WORK_WAIT)?;
@@ -278,23 +302,75 @@ impl LiveBoard {
         }
         Ok(())
     }
+
+    fn update(&mut self, items: Vec<Any>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut update = UpdateItems::new();
+        update.header = self.header();
+        update.items = items;
+        let answer: UpdateItemsResponse = self.session.call_within(&update, WORK_WAIT)?;
+        let results = answer.updated_items.iter().map(|one| &*one.status);
+        accepted(update.items.len(), results)
+    }
 }
 
-/// The id of a footprint, a track, or a via.
+fn looks(edits: &[Edit]) -> impl Iterator<Item = &Look> {
+    edits.iter().filter_map(|edit| match edit {
+        Edit::Restyle(look) => Some(look),
+        _ => None,
+    })
+}
+
+/// The footprints that were turned over, and every other item whose text is to
+/// look different, all with those looks. By their ids.
+///
+/// KiCad does not turn over what the same commit has changed before, so a text
+/// gets its look afterwards.
+fn with_new_looks(
+    edits: &[Edit],
+    homes: &[Any],
+    turned: Vec<Any>,
+) -> Result<BTreeMap<String, Any>> {
+    let turned = turned.into_iter();
+    let turned: BTreeMap<String, Any> = turned
+        .filter_map(|item| Some((id_in(&item)?, item)))
+        .collect();
+    let mut changed = turned.clone();
+    for look in looks(edits) {
+        let mut own = homes.iter().filter_map(|home| {
+            let new = restyled(home, look).transpose()?;
+            Some((home, new))
+        });
+        let (home, new) = own
+            .next()
+            .with_context(|| format!("KiCad has no text with the id {}", look.id))?;
+        let id = id_in(home).context("KiCad sent a text without an id")?;
+        let new = match (turned.get(&id), changed.get(&id)) {
+            (Some(over), Some(now)) => restyled(now, &look_on_other_face(look, home, over)?)?,
+            (None, Some(now)) => restyled(now, look)?,
+            _ => Some(new?),
+        };
+        changed.insert(id, new.context("KiCad lost a text of a footprint")?);
+    }
+    Ok(changed)
+}
+
+/// The id of a footprint, a track, a via, a text, or a line.
 fn id_in(item: &Any) -> Option<String> {
-    let id = |item: &Any| {
-        if let Some(part) = item.unpack::<FootprintInstance>()? {
-            return Ok(Some(part.id));
-        }
-        if let Some(track) = item.unpack::<Track>()? {
-            return Ok(Some(track.id));
-        }
-        if let Some(arc) = item.unpack::<TrackArc>()? {
-            return Ok(Some(arc.id));
-        }
-        Ok::<_, protobuf::Error>(item.unpack::<Via>()?.map(|via| via.id))
-    };
-    Some(id(item).ok()??.value.clone())
+    id_of_a(item, |part: &FootprintInstance| &part.id)
+        .or_else(|| id_of_a(item, |track: &Track| &track.id))
+        .or_else(|| id_of_a(item, |arc: &TrackArc| &arc.id))
+        .or_else(|| id_of_a(item, |via: &Via| &via.id))
+        .or_else(|| id_of_a(item, |text: &BoardText| &text.id))
+        .or_else(|| id_of_a(item, |text: &BoardTextBox| &text.id))
+        .or_else(|| id_of_a(item, |line: &BoardGraphicShape| &line.id))
+}
+
+fn id_of_a<M: MessageFull>(item: &Any, id: impl Fn(&M) -> &KIID) -> Option<String> {
+    let message: M = item.unpack().ok()??;
+    Some(id(&message).value.clone())
 }
 
 fn item_from(original: &Original) -> Result<Any> {
@@ -350,7 +426,7 @@ mod tests {
         ItemUpdateResult,
     };
     use crate::messages::envelope::{ApiRequest, ApiStatusCode};
-    use crate::wire::{Form, Kicads, Motion};
+    use crate::wire::{Align, Form, Kicads, Motion, Print, PrintForm};
 
     /// As much of pcbnew as changes need: items appear when a commit ends.
     #[derive(Default)]
@@ -686,5 +762,105 @@ mod tests {
         assert!(err.to_string().contains("gone does not exist"), "{err}");
         let log = std::mem::take(&mut kicad.lock().unwrap().log);
         assert_eq!(log, ["begin", "flip 1", "drop"], "nothing was changed");
+    }
+
+    fn print(id: &str) -> Edit {
+        Edit::Print(Print {
+            id: id.into(),
+            layer: "F.SilkS".into(),
+            form: PrintForm::Text {
+                words: "USB".into(),
+                at: [1, 2],
+                rotation: 0.0,
+                height: 1_000_000,
+                width: 1_000_000,
+                stroke: None,
+                align: Align::Center,
+                mirrored: false,
+            },
+        })
+    }
+
+    fn placed(id: &str, at: [i64; 2]) -> Edit {
+        Edit::Restyle(Look {
+            id: id.into(),
+            at: Some(at),
+            rotation: None,
+            height: None,
+            stroke: None,
+            hidden: None,
+        })
+    }
+
+    #[test]
+    fn a_text_is_added_changed_deleted_and_put_back() {
+        let (kicad, mut board) = open();
+        let log = || std::mem::take(&mut kicad.lock().unwrap().log);
+        board.change("Print", &[print("t")]).unwrap();
+        assert_eq!(log(), ["begin", "create 1", "commit Print"]);
+        let home = board.originals(&["t".to_string()]).unwrap();
+        let back = [Edit::Restore(home[0].clone())];
+
+        // Two changes of one text are one update.
+        let edits = [placed("t", [3, 4]), placed("t", [5, 6])];
+        board.change("Print", &edits).unwrap();
+        assert_eq!(log(), ["begin", "update 1", "commit Print"]);
+        assert_eq!(board.altered(&home).unwrap(), ["t"]);
+        board.change("Take back", &back).unwrap();
+        assert_eq!(log(), ["begin", "update 1", "commit Take back"]);
+        assert!(board.altered(&home).unwrap().is_empty());
+
+        board.change("Print", &[Edit::Delete("t".into())]).unwrap();
+        assert_eq!(board.altered(&home).unwrap(), ["t"]);
+        log();
+        board.change("Take back", &back).unwrap();
+        assert_eq!(log(), ["begin", "create 1", "commit Take back"]);
+        assert!(board.altered(&home).unwrap().is_empty());
+
+        let err = board.change("Print", &[placed("z", [0, 0])]).unwrap_err();
+        assert!(err.to_string().contains("no text with the id z"), "{err}");
+        assert!(log().is_empty(), "nothing was begun");
+    }
+
+    #[test]
+    fn a_footprint_and_its_text_change_in_one_update() {
+        let (kicad, mut board) = open();
+        let mut part: FootprintInstance = footprint().unpack().unwrap().unwrap();
+        let text = part.reference_field.mut_or_insert_default();
+        text.text.mut_or_insert_default().id = Some(id_of("name")).into();
+        kicad.lock().unwrap().items = vec![Any::pack(&part).unwrap()];
+        let motion = |flip| {
+            Edit::Move(Motion {
+                id: "r".into(),
+                at: [100, 200],
+                rotation: 30.0,
+                flip,
+            })
+        };
+        let name_at = |[x, y]: [i64; 2]| {
+            let there = kicad.lock().unwrap().items[0].unpack::<FootprintInstance>();
+            let there = there.unwrap().unwrap();
+            let at = there.reference_field.text.text.position.clone();
+            assert_eq!((at.x_nm, at.y_nm), (x, y));
+        };
+        // The text is named where it is before the footprint moves.
+        for edits in [
+            [placed("name", [3, 4]), motion(false)],
+            [motion(false), placed("name", [3, 4])],
+        ] {
+            board.change("R1", &edits).unwrap();
+            let log = std::mem::take(&mut kicad.lock().unwrap().log);
+            assert_eq!(log, ["begin", "update 1", "commit R1"]);
+            name_at([103, 204]);
+            board.undo().unwrap();
+            kicad.lock().unwrap().log.clear();
+        }
+        let edits = [placed("name", [3, 4]), motion(true)];
+        board.change("R1", &edits).unwrap();
+        let log = std::mem::take(&mut kicad.lock().unwrap().log);
+        assert_eq!(
+            log,
+            ["begin", "flip 1", "drop", "begin", "update 1", "commit R1"]
+        );
     }
 }

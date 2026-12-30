@@ -20,7 +20,7 @@ use crate::messages::board_types::{
     Footprint3DModel, FootprintInstance, Pad, ReferenceImage, ReferencePoint, Zone,
 };
 use crate::messages::enums::{HorizontalAlignment, VerticalAlignment};
-use crate::wire::Part;
+use crate::wire::{Look, Part};
 
 pub(crate) fn part_of(item: &Any) -> Option<Part> {
     let part = item.unpack::<FootprintInstance>().ok()??;
@@ -61,6 +61,40 @@ pub(crate) fn moved(item: &Any, at: [i64; 2], rotation: f64) -> Result<Any> {
         })?;
     }
     Ok(Any::pack(&part)?)
+}
+
+/// How a text of a footprint is to look after KiCad turned that over, when it is
+/// known how it was to look before.
+pub(crate) fn look_on_other_face(look: &Look, before: &Any, after: &Any) -> Result<Look> {
+    let place = |item: &Any| {
+        let part = item.unpack::<FootprintInstance>()?;
+        let part = part.context("the item is no footprint")?;
+        let at = [part.position.x_nm, part.position.y_nm];
+        Ok::<_, anyhow::Error>((at, part.orientation.value_degrees))
+    };
+    let ((home, own_turn), (there, other_turn)) = (place(before)?, place(after)?);
+    let straight = Motion {
+        from: home,
+        to: [0, 0],
+        turn: -own_turn,
+    };
+    let back = Motion {
+        from: [0, 0],
+        to: there,
+        turn: other_turn,
+    };
+    // Whichever way KiCad turns it over, a footprint that stands straight is
+    // mirrored from top to bottom.
+    Ok(Look {
+        at: look.at.map(|at| {
+            let [x, y] = straight.place(at);
+            back.place([x, -y])
+        }),
+        rotation: look
+            .rotation
+            .map(|angle| (other_turn + 180.0 - (angle - own_turn)).rem_euclid(360.0)),
+        ..look.clone()
+    })
 }
 
 struct Motion {
@@ -385,6 +419,32 @@ mod tests {
         let home = moved(&Any::pack(&there).unwrap(), [10 * MM, 20 * MM], 0.0).unwrap();
         let home: FootprintInstance = home.unpack().unwrap().unwrap();
         assert_eq!(inside::<Pad>(&home).position, at(11 * MM, 20 * MM));
+    }
+
+    #[test]
+    fn a_text_keeps_its_place_in_a_footprint_that_was_turned_over() {
+        let with = |at: [i64; 2], rotation: f64| {
+            let mut part = FootprintInstance::new();
+            part.position = Some(vector(at)).into();
+            part.orientation = degrees(rotation);
+            Any::pack(&part).unwrap()
+        };
+        // Above the footprint, which lies on its side.
+        let look = Look {
+            id: "t".into(),
+            at: Some([10, 15]),
+            rotation: Some(100.0),
+            height: Some(7),
+            stroke: None,
+            hidden: None,
+        };
+        let home = with([10, 20], 90.0);
+        // From left to right, and from top to bottom.
+        for (turn, at, rotation) in [(90.0, [10, 15], 260.0), (-90.0, [10, 25], 80.0)] {
+            let there = look_on_other_face(&look, &home, &with([10, 20], turn)).unwrap();
+            assert_eq!((there.at, there.rotation), (Some(at), Some(rotation)));
+            assert_eq!(there.height, look.height);
+        }
     }
 
     #[test]
